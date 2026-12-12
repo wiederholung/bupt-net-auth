@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        go: ['1.26.x', '1.27.x']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go }}
+      - name: Check dependencies and formatting
+        run: |
+          go mod verify
+          go mod tidy -diff
+          files=$(gofmt -l cmd internal)
+          if [[ -n "$files" ]]; then
+            echo "Run gofmt on these files:"
+            echo "$files"
+            exit 1
+          fi
+      - run: go vet ./...
+      - run: go test -race ./...
+      - name: Build and smoke-test the container offline
+        if: matrix.go == '1.27.x'
+        run: |
+          # Keep builder updates on a stable Go release with a pinned digest.
+          grep -Eq '^FROM .*golang:[0-9]+\.[0-9]+\.[0-9]+-alpine@sha256:[a-f0-9]{64} ' Dockerfile
+          docker build --tag bupt-net-auth:ci .
+          docker run --rm --network none bupt-net-auth:ci version
+          status=0
+          timeout 15 docker run --rm --network none bupt-net-auth:ci run || status=$?
+          test "$status" -eq 2
+          id=$(docker run --network none -d -e BUPT_USERNAME=example -e BUPT_PASSWORD=example bupt-net-auth:ci)
+          trap 'docker rm -f "$id" >/dev/null' EXIT
+          sleep 2
+          docker exec "$id" /bupt-net-auth healthcheck

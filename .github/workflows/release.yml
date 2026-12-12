@@ -1,0 +1,131 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+      stable: ${{ steps.validate.outputs.stable }}
+    steps:
+      - name: Validate the version for both GitHub and container registries
+        id: validate
+        run: |
+          n='(0|[1-9][0-9]*)'
+          id="($n|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)"
+          pattern="^v$n[.]$n[.]$n(-$id([.]$id)*)?$"
+          if [[ ! "$GITHUB_REF_NAME" =~ $pattern || ${#GITHUB_REF_NAME} -gt 129 ]]; then
+            echo '::error::Expected a version tag such as v1.0.0 or v1.0.0-rc.1'
+            exit 1
+          fi
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          stable=true
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then stable=false; fi
+          echo "stable=$stable" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: tag
+    uses: ./.github/workflows/ci.yml
+
+  binaries:
+    needs: [tag, ci]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.x'
+      - name: Cross-compile and checksum release archives
+        run: |
+          mkdir dist
+          for os in linux windows darwin; do
+            for arch in amd64 arm64; do
+              name="bupt-net-auth_${VERSION}_${os}_${arch}"
+              bin=bupt-net-auth
+              if [[ "$os" == windows ]]; then bin+=.exe; fi
+              CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath \
+                -ldflags="-s -w -X main.version=$VERSION" -o "$bin" ./cmd/bupt-net-auth
+              if [[ "$os" == windows ]]; then
+                zip -q "dist/$name.zip" "$bin" LICENSE
+              else
+                tar -czf "dist/$name.tar.gz" "$bin" LICENSE
+              fi
+            done
+          done
+          cd dist
+          sha256sum *.tar.gz *.zip > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes \
+            --title "$GITHUB_REF_NAME" "${flags[@]}"
+
+  images:
+    needs: [tag, ci]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      HAS_DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+      VERSION: ${{ needs.tag.outputs.version }}
+      STABLE: ${{ needs.tag.outputs.stable }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: env.HAS_DOCKERHUB_TOKEN == 'true'
+        with:
+          username: wiederholung
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Select registries and tags
+        id: images
+        run: |
+          repos=("ghcr.io/$GITHUB_REPOSITORY")
+          if [[ "$HAS_DOCKERHUB_TOKEN" == true ]]; then
+            repos+=(wiederholung/bupt-net-auth)
+          else
+            echo '::warning::DOCKERHUB_TOKEN is unset. Publishing to GHCR only.'
+          fi
+          tags=()
+          for repo in "${repos[@]}"; do
+            tags+=("$repo:$VERSION")
+            if [[ "$STABLE" == true ]]; then tags+=("$repo:latest"); fi
+          done
+          (IFS=,; echo "tags=${tags[*]}") >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          build-args: VERSION=${{ env.VERSION }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+          tags: ${{ steps.images.outputs.tags }}
+          push: true
